@@ -48,11 +48,18 @@ assert img_lr_np.shape[-2:] == (32, 32)
 assert img_hr_np.shape[-2:] == (256, 256)
 
 if PLOT:
-    plot_image_grid(
-        [img_lr_np, img_hr_np], 
-        factor=4, 
-        nrow=2
-    )
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+
+    axes[0].imshow(img_lr_np.transpose(1, 2, 0))
+    axes[0].set_title("Low Resolution (32x32)")
+    axes[0].axis("off")
+
+    axes[1].imshow(img_hr_np.transpose(1, 2, 0))
+    axes[1].set_title("High Resolution (256x256)")
+    axes[1].axis("off")
+
+    plt.tight_layout()
+    plt.show()
 
 # Set up training parameters (same as lab).
 INPUT = 'noise'
@@ -87,7 +94,6 @@ print('Number of params: %d' % s)
 
 mse = torch.nn.MSELoss().to(device)
 
-# Train the network (original lab closure/optimize pattern).
 net_input_saved = net_input.detach().clone()
 noise = net_input.detach().clone()
 out_avg = None
@@ -102,10 +108,8 @@ def closure():
             noise.normal_() * reg_noise_std
         )
 
-    # Generate high-resolution reconstruction
     out = net(net_input)
 
-    # Downscale reconstruction to low resolution
     out_lr = F.interpolate(
         out,
         size=img_lr_torch.shape[-2:],
@@ -114,11 +118,9 @@ def closure():
         antialias=True
     )
 
-    # Compare against the actual low-resolution image
     total_loss = mse(out_lr, img_lr_torch)
     total_loss.backward()
 
-    # Exponential moving average
     if out_avg is None:
         out_avg = out.detach().clone()
     else:
@@ -127,7 +129,6 @@ def closure():
             + out.detach() * (1 - exp_weight)
         )
 
-    # Evaluate against original high-resolution image
     out_np = np.clip(
         torch_to_np(out),
         0,
@@ -147,7 +148,7 @@ def closure():
             'PSNR_gt:', psnr_gt
         )
 
-    if PLOT and i % show_every == 0:
+    ''' if PLOT and i % show_every == 0:
         plot_image_grid(
             [
                 np.clip(img_hr_np, 0, 1),
@@ -155,7 +156,7 @@ def closure():
             ],
             factor=figsize,
             nrow=2
-        )
+        ) '''
 
     i += 1
     return total_loss
