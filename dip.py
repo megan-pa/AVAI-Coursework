@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 from models import *
 import lpips
+import argparse
 import torch
 import torch.optim
 import torch.nn.functional as F
@@ -12,6 +13,8 @@ from utils.denoising_utils import *
 
 if torch.cuda.is_available():
     device = torch.device('cuda')
+elif torch.mps.is_available():
+    device = torch.device('mps')
 else:
     device = torch.device('cpu')
 print('Device:', device)
@@ -20,9 +23,62 @@ imsize = -1
 lpips_fn = lpips.LPIPS(net='alex').to(device)
 PLOT = True
 
+def evaluate_image(hr_np, pred_np):
+    psnr = peak_signal_noise_ratio(
+        hr_np,
+        pred_np,
+        data_range=1.0
+    )
 
-def run_dip(image_id, learning_rate=0.01, num_iterations=2000):
-    scale = 8
+    ssim = structural_similarity(
+        hr_np,
+        pred_np,
+        data_range=1.0,
+        channel_axis=0
+    )
+
+    a = torch.from_numpy(hr_np).float().unsqueeze(0)
+    b = torch.from_numpy(pred_np).float().unsqueeze(0)
+
+    a = a.to(device) * 2 - 1
+    b = b.to(device) * 2 - 1
+
+    with torch.no_grad():
+        lp = lpips_fn(a, b).item()
+
+    return {
+        "psnr": psnr,
+        "ssim": ssim,
+        "lpips": lp
+    }
+
+
+# --- Task 2.2: Adding Noise --- 
+def add_noise(image, noise_std=0.00, seed=42):
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(loc=0.0, scale=noise_std, size=image.shape)
+    noisy_image = np.clip(image + noise, 0.0, 1.0)
+
+    return noisy_image.astype(np.float32)
+
+# --- Task 2.3: Downscaling Function ---
+def downscale_image(image, factor=2):
+    image_t = torch.from_numpy(image).float().unsqueeze(0)
+
+    with torch.no_grad():
+        downscaled = F.interpolate(
+            image_t,
+            scale_factor= 1 / factor,
+            mode="bicubic",
+            align_corners=False,
+            antialias=True
+        )
+
+    return downscaled[0].clamp(0, 1).numpy()
+
+def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=True, noise_std=0.0, scale=8):
+    # checking that image is only ever going under x8 or x16 super resolution 
+    assert scale in (8, 16), f"scale must be 8 or 16, got {scale}"
     crop_size = 32
 
     split = 'train' if int(image_id) <= 800 else 'valid'
@@ -37,29 +93,53 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000):
     )
 
     img_hr_pil = img_hr_pil.crop(
-        (0, 0, crop_size * scale, crop_size * scale)
+        (0, 0, crop_size * 8, crop_size * 8)
     )
 
     img_lr_np = pil_to_np(img_lr_pil)
     img_hr_np = pil_to_np(img_hr_pil)
 
-    img_lr_torch = np_to_torch(img_lr_np).to(device)
+    if scale == 16:
+        img_lr_np = downscale_image(
+            img_lr_np,
+            factor=2
+        )
+
+    # NOTE remove when not looking at impact of noise
+    img_lr_noisy_np = add_noise(
+        img_lr_np,
+        noise_std=noise_std
+    )
+
+    img_lr_torch = np_to_torch(img_lr_noisy_np).to(device)
+
+    # --- Bicubic interpolation baseline ---
+    with torch.no_grad():
+        bicubic = F.interpolate(
+            img_lr_torch,
+            size=img_hr_np.shape[-2:],
+            mode="bicubic",
+            align_corners=False
+        )
+
+    bicubic_np = np.clip(
+        torch_to_np(bicubic),
+        0.0,
+        1.0
+    )   
 
     print('LR shape:', img_lr_np.shape)
     print('HR shape:', img_hr_np.shape)
-
-    assert img_lr_np.shape[-2:] == (32, 32)
-    assert img_hr_np.shape[-2:] == (256, 256)
 
     if PLOT:
         ig, axes = plt.subplots(1, 2, figsize=(10, 5))
 
         axes[0].imshow(img_lr_np.transpose(1, 2, 0))
-        axes[0].set_title("Low Resolution (32x32)")
+        axes[0].set_title(f"Low Resolution ({img_lr_np.shape[2]} x {img_lr_np.shape[1]})")
         axes[0].axis("off")
 
         axes[1].imshow(img_hr_np.transpose(1, 2, 0))
-        axes[1].set_title("High Resolution (256x256)")
+        axes[1].set_title(f"High Resolution ({img_hr_np.shape[2]} x {img_hr_np.shape[1]})")
         axes[1].axis("off")
 
         plt.tight_layout()
@@ -192,27 +272,8 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000):
             1
         )
 
-    final_psnr = peak_signal_noise_ratio(
-        img_hr_np,
-        out_np,
-        data_range=1.0
-    )
-
-    final_ssim = structural_similarity(
-        img_hr_np,
-        out_np,
-        data_range=1.0,
-        channel_axis=0
-    )
-
-    a = torch.from_numpy(img_hr_np).float().unsqueeze(0).to(device) * 2 - 1
-    b = torch.from_numpy(out_np).float().unsqueeze(0).to(device) * 2 - 1
-    with torch.no_grad():
-        final_lpips = lpips_fn(a, b).item()
-    
-    print('Final PSNR:', final_psnr)
-    print('Final SSIM:', final_ssim)
-    print('Final LPIPS:', final_lpips)
+    dip_metrics = evaluate_image(img_hr_np, out_np)
+    bicubic_metrics = evaluate_image(img_hr_np, bicubic_np)
 
     if PLOT:
         plot_image_grid(
@@ -223,16 +284,42 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000):
 
         plt.show()
 
-    return {
+    result = {
         "image_id": image_id,
         "learning_rate": learning_rate,
         "iterations": num_iterations,
-        "psnr": final_psnr,
-        "ssim": final_ssim,
-        "lpips": final_lpips
+        "noise_std": noise_std, 
+
+        "psnr": dip_metrics["psnr"],
+        "ssim": dip_metrics["ssim"],
+        "lpips": dip_metrics["lpips"],
+
+        "bicubic_psnr": bicubic_metrics["psnr"],
+        "bicubic_ssim": bicubic_metrics["ssim"],
+        "bicubic_lpips": bicubic_metrics["lpips"],
+        "scale": scale
     }
 
+    if return_images:
+        result.update({
+            "_lr_np": img_lr_np,
+            "_lr_noisy_np": img_lr_noisy_np,
+            "_hr_np": img_hr_np,
+            "_out_np": out_np,
+            "_bicubic_np": bicubic_np
+        })
+
+    return result
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scale", type=int, default=8, choices=[8, 16])
+    parser.add_argument("--iters", type=int, default=500)
+    parser.add_argument("--lr", type=float, default=0.01)
+    args = parser.parse_args()
+
+    PLOT = False
+    
     image_ids = [f"{i:04d}" for i in range(1, 11)]  
 
     results = []
@@ -242,8 +329,10 @@ if __name__ == "__main__":
 
         result = run_dip(
             image_id=image_id,
-            learning_rate=0.01,
-            num_iterations=500
+            learning_rate=args.lr,
+            num_iterations=args.iters,
+            return_images=False,
+            scale=args.scale
         )
 
         results.append(result)
@@ -257,4 +346,4 @@ if __name__ == "__main__":
     print("\nMean SSIM:", df["ssim"].mean())
     print("\nMean LPIPS:", df["lpips"].mean())
 
-    df.to_csv("dip_results.csv", index=False)
+    df.to_csv(f"dip_results_x{args.scale}.csv", index=False)
