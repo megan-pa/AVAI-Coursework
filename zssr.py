@@ -6,13 +6,10 @@ import torch.nn.functional as F
 import numpy as np
 from PIL import Image
 from pathlib import Path
-
 import lpips
 import matplotlib.pyplot as plt
 import pandas as pd
-
-from skimage.metrics import peak_signal_noise_ratio
-from skimage.metrics import structural_similarity
+from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
 DEVICE = torch.device(
     "mps" if torch.backends.mps.is_available()
@@ -22,11 +19,11 @@ DEVICE = torch.device(
 HR_DIR = Path("data/DIV2K_valid_HR")
 LR_DIR = Path("data/DIV2K_valid_LR_x8")
 
-tuning_ids = [f"{i:04d}" for i in range(801, 806)]
 eval_ids = [f"{i:04d}" for i in range(806, 856)]
 
-# --- Section 2.2: Adding Noise ---
+# --- HELPERS ---
 def add_noise(image, noise_std=0.05, seed=42):
+    ''' Helper for task 2.2, adding noise degradation ''' 
     rng = np.random.default_rng(seed)
     noise = rng.normal(loc=0.0, scale=noise_std, size=image.shape)
     noisy_image = np.clip(image+noise, 0.0, 1.0)
@@ -34,6 +31,7 @@ def add_noise(image, noise_std=0.05, seed=42):
 
 # --- Task 2.3: Downscaling Function ---
 def downscale_image(image, factor=2):
+    ''' Helper for task 2.3, performing x16 super-resolution ''' 
     image_t = torch.from_numpy(image).float().unsqueeze(0)
 
     with torch.no_grad():
@@ -47,7 +45,10 @@ def downscale_image(image, factor=2):
 
     return downscaled[0].clamp(0, 1).numpy()
 
+
+# --- DATA LOADING --- 
 def load_images(image_id, crop=32):
+    ''' Loading images and centre crops ''' 
     hr_path = HR_DIR / f"{image_id}.png"
     lr_path = LR_DIR / f"{image_id}x8.png"
 
@@ -77,6 +78,8 @@ def load_images(image_id, crop=32):
 
     return lr, hr
 
+
+# --- IMAGE RECONSTRUCTION ---
 class ZSSR(nn.Module):
     def __init__(self, channels=64, depth=8):
         super().__init__()
@@ -206,7 +209,7 @@ def self_ensemble(model, lr_img, scale=2):
 
             sr = model(x).clamp(0, 1).cpu()
 
-            # Reverse the transformations
+            # reversing the transformations - geometric augmentation
             if flip:
                 sr = torch.flip(sr, dims=(-1,))
 
@@ -264,7 +267,6 @@ def run_zssr(lr_img, lr=0.001, iters=500, scale=8, patch_size=32, son_noise_std=
         model.train()
 
         for i in range(iters):
-
             x, y = sample_pair(
                 pairs,
                 patch_size=patch_size,
@@ -316,6 +318,8 @@ def run_zssr(lr_img, lr=0.001, iters=500, scale=8, patch_size=32, son_noise_std=
 
 lpips_model = lpips.LPIPS(net="alex").to(DEVICE).eval()
 
+
+# --- MODEL EVALUATION --- 
 def evaluate(sr, hr):
     sr_np = sr.detach().cpu().squeeze(0).permute(1, 2, 0).numpy()
     hr_np = hr.detach().cpu().squeeze(0).permute(1, 2, 0).numpy()
@@ -337,6 +341,7 @@ def evaluate(sr, hr):
         ).item()
 
     return psnr, ssim, lpips_score
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -410,7 +415,7 @@ if __name__ == "__main__":
         print(f"LR shape: {lr_img.shape}")
         print(f"HR shape: {hr_img.shape}")
 
-        # Confirm the correct scaling factor
+        # checking scaling factors
         assert hr_img.shape[-2] == (
             lr_img.shape[-2] * args.scale
         )
@@ -419,7 +424,6 @@ if __name__ == "__main__":
             lr_img.shape[-1] * args.scale
         )
 
-        # run ZSSR
         sr_img = run_zssr(
             lr_img,
             lr=args.lr,

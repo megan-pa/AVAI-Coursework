@@ -85,7 +85,7 @@ def downscale_image(image, factor=2):
 
 # --- DATA LOADING --- 
 def load_images(image_id, crop=32):
-    ''' Runs DIP evaluation on selected validation images ''' 
+    ''' Laods images and crops  ''' 
     split = 'train' if int(image_id) <= 800 else 'valid'
     fname_lr = f'data/DIV2K_{split}_LR_x8/{image_id}x8.png'
     fname_hr = f'data/DIV2K_{split}_HR/{image_id}.png'
@@ -93,7 +93,7 @@ def load_images(image_id, crop=32):
     img_lr_pil = get_image(fname_lr, imsize)[0]
     img_hr_pil = get_image(fname_hr, imsize)[0]
     
-    # Centre crop the LR image
+    # centre crop the LR image
     w, h = img_lr_pil.size
     
     left = (w - crop) // 2
@@ -105,8 +105,8 @@ def load_images(image_id, crop=32):
         left + crop,
         top + crop
     ))
-    
-    # Extract the corresponding HR region
+
+    # extract the corresponding HR region
     img_hr_pil = img_hr_pil.crop((
         left * 8,
         top * 8,

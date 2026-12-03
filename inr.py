@@ -2,7 +2,6 @@ import torch
 from pathlib import Path
 import pandas as pd
 import lpips
-
 import argparse
 import numpy as np
 from PIL import Image
@@ -20,33 +19,11 @@ else:
 print('Device:', device)
 
 lpips_fn = lpips.LPIPS(net='alex').to(device)
-
-tuning_ids = [f"{i:04d}" for i in range(801, 806)]
 eval_ids = [f"{i:04d}" for i in range(806, 856)]
 
-# --- Section 2.2: Adding Noise ---
-def add_noise(image, noise_std=0.05, seed=42):
-    rng = np.random.default_rng(seed)
-    noise = rng.normal(loc=0.0, scale=noise_std, size=image.shape)
-    noisy_image = np.clip(image+noise, 0.0, 1.0)
-    return noisy_image.astype(np.float32)
-
-# --- Task 2.3: Downscaling Function ---
-def downscale_image(image, factor=2):
-    image_t = torch.from_numpy(image).float().unsqueeze(0)
-
-    with torch.no_grad():
-        downscaled = F.interpolate(
-            image_t,
-            scale_factor= 1 / factor,
-            mode="bicubic",
-            align_corners=False,
-            antialias=True
-        )
-
-    return downscaled[0].clamp(0, 1).numpy()
-
+# --- HELPERS --- 
 def evaluate_image(hr_np, pred_np):
+    ''' Calculatons for PSNR, SSIM and LPIPS metrics '''
     psnr = peak_signal_noise_ratio(
         hr_np,
         pred_np,
@@ -60,6 +37,7 @@ def evaluate_image(hr_np, pred_np):
         channel_axis=0
     )
 
+    # tensors created to perform LPIPS calculation
     a = torch.from_numpy(hr_np).float().unsqueeze(0)
     b = torch.from_numpy(pred_np).float().unsqueeze(0)
 
@@ -75,7 +53,32 @@ def evaluate_image(hr_np, pred_np):
         "lpips": lp
     }
 
-# --- Initialisation of SIREN Layers ---
+def add_noise(image, noise_std=0.00, seed=42):
+    ''' Helper for task 2.2, adding noise degradation '''
+    # generating Gaussian noise with zero-mean
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(loc=0.0, scale=noise_std, size=image.shape)
+    noisy_image = np.clip(image+noise, 0.0, 1.0)        # return image after noise is added 
+    return noisy_image.astype(np.float32)
+
+def downscale_image(image, factor=2):
+    ''' Helper for task 2.3, performing x16 super-resolution '''
+    image_t = torch.from_numpy(image).float().unsqueeze(0)
+
+    # applying further bicubic sampling for experiment 
+    with torch.no_grad():
+        downscaled = F.interpolate(
+            image_t,
+            scale_factor= 1 / factor,
+            mode="bicubic",
+            align_corners=False,
+            antialias=True
+        )
+
+    return downscaled[0].clamp(0, 1).numpy()
+
+
+# --- SIREN LAYERS ---
 class SineLayer(nn.Module):
     def __init__(self, in_features, out_features, bias=True, is_first=False, omega_0=30.0):
         super().__init__()
@@ -123,7 +126,8 @@ class Siren(nn.Module):
     def forward(self, coords):
         return self.net(coords)
 
-# --- Data Preparation ---
+
+# --- DATA LOADING ---
 def get_mgrid(h, w):
     ys, xs = torch.linspace(-1, 1, h), torch.linspace(-1, 1, w)
     return torch.stack(torch.meshgrid(ys, xs, indexing='ij'), -1).reshape(-1, 2)
@@ -152,7 +156,7 @@ def load_images(image_id, crop=32):
         top + crop
     ))
 
-    # Extract corresponding HR region
+    # extract the corresponding HR region
     hr = hr.crop((
         left * 8,
         top * 8,
@@ -160,13 +164,14 @@ def load_images(image_id, crop=32):
         (top + crop) * 8
     ))
 
-    # Convert to NumPy arrays (C, H, W)
+    # convert to NumPy arrays (C, H, W)
     lr_np = np.asarray(lr, dtype=np.float32).transpose(2, 0, 1) / 255.0
     hr_np = np.asarray(hr, dtype=np.float32).transpose(2, 0, 1) / 255.0
 
     return lr_np, hr_np
 
 def save_comparison(lr_np, out_np, hr_np, path):
+    ''' Saving qualitative comparison between bicubic interpolation, INR and ground truth'''
     lr_t = torch.from_numpy(lr_np).unsqueeze(0)
     bicubic = F.interpolate(lr_t, size=hr_np.shape[1:], mode='bicubic', align_corners=False).clamp(0, 1)[0].numpy()
 
@@ -185,6 +190,8 @@ def save_comparison(lr_np, out_np, hr_np, path):
     plt.savefig(path, dpi=150)
     plt.close(fig)
 
+
+# --- IMAGE RECONSTRUCTION/EVALUATION --- 
 def run_inr(image_id, lr=1e-4, iters=500, scale=8, crop=32, noise_std=0.00):
     assert scale in (8, 16), f"scale must be 8 or 16, got {scale}"
     
@@ -193,12 +200,10 @@ def run_inr(image_id, lr=1e-4, iters=500, scale=8, crop=32, noise_std=0.00):
     if scale == 16: 
         lr_np = downscale_image(lr_np, factor=2)
 
-    # NOTE added for section 2.2
     lr_noisy_np = add_noise(lr_np, noise_std=noise_std, seed=42)
-
     lr_t = torch.from_numpy(lr_noisy_np).unsqueeze(0).to(device)
 
-    # --- Bicubic interpolation baseline ---
+    # bicubic interpolation baseline
     with torch.no_grad():
         bicubic = F.interpolate(
             lr_t,
@@ -285,7 +290,7 @@ if __name__ == "__main__":
 
     csv_path = results_dir / f"inr_{experiment_name}.csv"
 
-    # Resume from previously completed experiments
+    # resuming from previously completed experiments
     if csv_path.exists():
         df = pd.read_csv(csv_path, dtype={"image_id": str})
         results = df.to_dict("records")
@@ -312,7 +317,7 @@ if __name__ == "__main__":
             crop=32
         )
 
-        # Save qualitative comparison
+        # save qualitative comparison
         fig, axes = plt.subplots(1, 4, figsize=(14, 4))
 
         panels = [
@@ -337,7 +342,7 @@ if __name__ == "__main__":
 
         plt.close(fig)
 
-        # Exclude image arrays from CSV
+        # exclude image arrays from CSV
         metrics = {
             k: v for k, v in result.items()
             if not k.startswith("_")
@@ -345,7 +350,7 @@ if __name__ == "__main__":
 
         results.append(metrics)
 
-        # Save after every image
+        # save after every image
         df = pd.DataFrame(results)
         df.to_csv(csv_path, index=False)
 
