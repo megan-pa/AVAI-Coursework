@@ -24,10 +24,11 @@ imsize = -1
 lpips_fn = lpips.LPIPS(net='alex').to(device)
 PLOT = True
 
-tuning_ids = [f"{i:04d}" for i in range(801, 806)]
 eval_ids = [f"{i:04d}" for i in range(806, 856)]
 
+# --- HELPERS --- 
 def evaluate_image(hr_np, pred_np):
+    ''' Calculations for PSNR, SSIM and LPIPS metrics '''
     psnr = peak_signal_noise_ratio(
         hr_np,
         pred_np,
@@ -40,7 +41,8 @@ def evaluate_image(hr_np, pred_np):
         data_range=1.0,
         channel_axis=0
     )
-
+    
+    # tensors created to perform LPIPS calculation
     a = torch.from_numpy(hr_np).float().unsqueeze(0)
     b = torch.from_numpy(pred_np).float().unsqueeze(0)
 
@@ -56,18 +58,19 @@ def evaluate_image(hr_np, pred_np):
         "lpips": lp
     }
 
-# --- Task 2.2: Adding Noise --- 
 def add_noise(image, noise_std=0.00, seed=42):
+    ''' Helper for task 2.2, adding noise degradation ''' 
+    # generating Gaussian noise with zero-mean
     rng = np.random.default_rng(seed)
     noise = rng.normal(loc=0.0, scale=noise_std, size=image.shape)
-    noisy_image = np.clip(image + noise, 0.0, 1.0)
-
+    noisy_image = np.clip(image + noise, 0.0, 1.0)          # return image after noise is added 
     return noisy_image.astype(np.float32)
 
-# --- Task 2.3: Downscaling Function ---
 def downscale_image(image, factor=2):
+    ''' Helper for task 2.3, performing x16 super-resolution '''
     image_t = torch.from_numpy(image).float().unsqueeze(0)
 
+    # applying further bicubic sampling for experiment 
     with torch.no_grad():
         downscaled = F.interpolate(
             image_t,
@@ -79,53 +82,56 @@ def downscale_image(image, factor=2):
 
     return downscaled[0].clamp(0, 1).numpy()
 
-def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=True, noise_std=0.0, scale=8):
-    # checking that image is only ever going under x8 or x16 super resolution 
-    assert scale in (8, 16), f"scale must be 8 or 16, got {scale}"
-    crop_size = 32
 
+# --- DATA LOADING --- 
+def load_images(image_id, crop=32):
+    ''' Runs DIP evaluation on selected validation images ''' 
     split = 'train' if int(image_id) <= 800 else 'valid'
     fname_lr = f'data/DIV2K_{split}_LR_x8/{image_id}x8.png'
     fname_hr = f'data/DIV2K_{split}_HR/{image_id}.png'
-
+    
     img_lr_pil = get_image(fname_lr, imsize)[0]
     img_hr_pil = get_image(fname_hr, imsize)[0]
-
+    
     # Centre crop the LR image
     w, h = img_lr_pil.size
-
-    left = (w - crop_size) // 2
-    top = (h - crop_size) // 2
-
-    img_lr_pil = img_lr_pil.crop(
-        (
-            left,
-            top,
-            left + crop_size,
-            top + crop_size
-        )
-    )
-
+    
+    left = (w - crop) // 2
+    top = (h - crop) // 2
+    
+    img_lr_pil = img_lr_pil.crop((
+        left,
+        top,
+        left + crop,
+        top + crop
+    ))
+    
     # Extract the corresponding HR region
-    img_hr_pil = img_hr_pil.crop(
-        (
-            left * 8,
-            top * 8,
-            (left + crop_size) * 8,
-            (top + crop_size) * 8
-        )
-    )
-
+    img_hr_pil = img_hr_pil.crop((
+        left * 8,
+        top * 8,
+        (left + crop) * 8,
+        (top + crop) * 8
+    ))
+    
     img_lr_np = pil_to_np(img_lr_pil)
     img_hr_np = pil_to_np(img_hr_pil)
 
-    if scale == 16:
-        img_lr_np = downscale_image(
-            img_lr_np,
-            factor=2
-        )
+    return img_lr_np, img_hr_np
+    
 
-    # --- TASK 2.2 NOISE --- 
+# --- IMAGE RECONSTRUCTION/EVALUATION ---
+def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=True, noise_std=0.0, scale=8):
+    ''' Runs DIP evaluation on selected validation images ''' 
+    # checking that image is only ever going under x8 or x16 super resolution 
+    assert scale in (8, 16), f"scale must be 8 or 16, got {scale}"
+    img_lr_np, img_hr_np = load_images(image_id, crop=32)
+
+    # perform x16 super-resolution depending on scale factor
+    if scale == 16:
+        img_lr_np = downscale_image(img_lr_np, factor=2)
+
+    # adding Gaussian noise when sigma is greater than 0
     img_lr_noisy_np = add_noise(
         img_lr_np,
         noise_std=noise_std
@@ -133,7 +139,7 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
 
     img_lr_torch = np_to_torch(img_lr_noisy_np).to(device)
 
-    # --- Bicubic interpolation baseline ---
+    # bicubic interpolation baseline 
     with torch.no_grad():
         bicubic = F.interpolate(
             img_lr_torch,
@@ -142,17 +148,14 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
             align_corners=False
         )
 
-    bicubic_np = np.clip(
-        torch_to_np(bicubic),
-        0.0,
-        1.0
-    )   
+    bicubic_np = np.clip(torch_to_np(bicubic), 0.0, 1.0)   
 
     print('LR shape:', img_lr_np.shape)
     print('HR shape:', img_hr_np.shape)
 
+    # displaying plots during reconstruction
     if PLOT:
-        ig, axes = plt.subplots(1, 2, figsize=(10, 5))
+        fig, axes = plt.subplots(1, 2, figsize=(10, 5))
 
         axes[0].imshow(img_lr_np.transpose(1, 2, 0))
         axes[0].set_title(f"Low Resolution ({img_lr_np.shape[2]} x {img_lr_np.shape[1]})")
@@ -165,18 +168,16 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
         plt.tight_layout()
         plt.show()
 
-    # Setting up training parameters
+    # parameters for optimisation 
     INPUT = 'noise'
     pad = 'reflection'
     OPT_OVER = 'net'
     reg_noise_std = 1. / 30.
     LR = learning_rate
     OPTIMIZER = 'adam'
-    show_every = 100
     exp_weight = 0.99
     num_iter = num_iterations
     input_depth = 32
-    figsize = 4
 
     ''' Network Architecture: 
     - 128 feature channels in encoder (downsampling) and decoder (upsampling) 
@@ -195,7 +196,7 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
     net_input = get_noise(
         input_depth,
         INPUT,
-        (img_hr_pil.size[1], img_hr_pil.size[0])
+        img_hr_np.shape[-2:]
     ).to(device).detach()
 
     s = sum(np.prod(list(p.size())) for p in net.parameters())
@@ -203,15 +204,19 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
 
     mse = torch.nn.MSELoss().to(device)
 
+    # original random input is kept for final reconstruction of the image
     net_input_saved = net_input.detach().clone()
     noise = net_input.detach().clone()
     out_avg = None
 
     i = 0
-
     def closure():
+        ''' Optimisation for a single training iteration.
+        HR reconstruction is downsampled to LR dimensions and calculates gradients  ''' 
         nonlocal i, out_avg, net_input
 
+        # adding random noise to output
+        # this is NOT the same as task 2.2 
         if reg_noise_std > 0:
             net_input = net_input_saved + (
                 noise.normal_() * reg_noise_std
@@ -238,31 +243,11 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
                 + out.detach() * (1 - exp_weight)
             )
 
-        if PLOT and i % 10 == 0:
-            out_np = np.clip(
-                torch_to_np(out),
-                0,
-                1
-            )
-            
-            psnr_gt = peak_signal_noise_ratio(
-                img_hr_np,
-                out_np,
-                data_range=1.0
-            )
-            
-            print(
-                'Iteration:', i,
-                'Loss:', total_loss.item(),
-                'PSNR_gt:', psnr_gt
-            )
-
         if i % 50 == 0:
             print('Iteration:', i, 'Loss:', total_loss.item(), flush=True)
 
         i += 1
         return total_loss
-
 
     p = get_params(OPT_OVER, net, net_input)
     optimize(OPTIMIZER, p, closure, LR, num_iter)
@@ -364,7 +349,7 @@ if __name__ == "__main__":
             scale=args.scale
         )
 
-        # Save qualitative comparison
+        # save qualitative comparison
         fig, axes = plt.subplots(1, 4, figsize=(14, 4))
 
         panels = [

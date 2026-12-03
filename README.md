@@ -1,1 +1,1 @@
-# AVAI-Coursework
+# Single-Image Super-Resolution 
