@@ -9,6 +9,7 @@ import torch
 import torch.optim
 import torch.nn.functional as F
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
+from pathlib import Path
 from utils.denoising_utils import *
 
 if torch.cuda.is_available():
@@ -22,6 +23,9 @@ print('Device:', device)
 imsize = -1
 lpips_fn = lpips.LPIPS(net='alex').to(device)
 PLOT = True
+
+tuning_ids = [f"{i:04d}" for i in range(801, 806)]
+eval_ids = [f"{i:04d}" for i in range(806, 856)]
 
 def evaluate_image(hr_np, pred_np):
     psnr = peak_signal_noise_ratio(
@@ -51,7 +55,6 @@ def evaluate_image(hr_np, pred_np):
         "ssim": ssim,
         "lpips": lp
     }
-
 
 # --- Task 2.2: Adding Noise --- 
 def add_noise(image, noise_std=0.00, seed=42):
@@ -88,12 +91,29 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
     img_lr_pil = get_image(fname_lr, imsize)[0]
     img_hr_pil = get_image(fname_hr, imsize)[0]
 
+    # Centre crop the LR image
+    w, h = img_lr_pil.size
+
+    left = (w - crop_size) // 2
+    top = (h - crop_size) // 2
+
     img_lr_pil = img_lr_pil.crop(
-        (0, 0, crop_size, crop_size)
+        (
+            left,
+            top,
+            left + crop_size,
+            top + crop_size
+        )
     )
 
+    # Extract the corresponding HR region
     img_hr_pil = img_hr_pil.crop(
-        (0, 0, crop_size * 8, crop_size * 8)
+        (
+            left * 8,
+            top * 8,
+            (left + crop_size) * 8,
+            (top + crop_size) * 8
+        )
     )
 
     img_lr_np = pil_to_np(img_lr_pil)
@@ -105,7 +125,7 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
             factor=2
         )
 
-    # NOTE remove when not looking at impact of noise
+    # --- TASK 2.2 NOISE --- 
     img_lr_noisy_np = add_noise(
         img_lr_np,
         noise_std=noise_std
@@ -158,13 +178,18 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
     input_depth = 32
     figsize = 4
 
-    # Network structure (same lab skip network).
-    net = get_net(input_depth, 'skip', pad,
-                skip_n33d=128,
-                skip_n33u=128,
-                skip_n11=4,
-                num_scales=5,
-                upsample_mode='bilinear').to(device)
+    ''' Network Architecture: 
+    - 128 feature channels in encoder (downsampling) and decoder (upsampling) 
+    - 4 feature channels in skip connections
+    - 5 spatial scales 
+    - Bilinear upsampling '''
+    net = get_net(
+        input_depth, 'skip', pad,
+        skip_n33d=128,
+        skip_n33u=128,
+        skip_n11=4,
+        num_scales=5,
+        upsample_mode='bilinear').to(device)
 
 
     net_input = get_noise(
@@ -213,18 +238,6 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
                 + out.detach() * (1 - exp_weight)
             )
 
-        out_np = np.clip(
-            torch_to_np(out),
-            0,
-            1
-        )
-
-        psnr_gt = peak_signal_noise_ratio(
-            img_hr_np,
-            out_np,
-            data_range=1.0
-        )
-
         if PLOT and i % 10 == 0:
             out_np = np.clip(
                 torch_to_np(out),
@@ -243,17 +256,6 @@ def run_dip(image_id, learning_rate=0.01, num_iterations=2000, return_images=Tru
                 'Loss:', total_loss.item(),
                 'PSNR_gt:', psnr_gt
             )
-
-        # adding 
-        ''' if PLOT and i % show_every == 0:
-            plot_image_grid(
-                [
-                    np.clip(img_hr_np, 0, 1),
-                    np.clip(torch_to_np(out_avg), 0, 1)
-                ],
-                factor=figsize,
-                nrow=2
-            ) '''
 
         if i % 50 == 0:
             print('Iteration:', i, 'Loss:', total_loss.item(), flush=True)
@@ -316,34 +318,103 @@ if __name__ == "__main__":
     parser.add_argument("--scale", type=int, default=8, choices=[8, 16])
     parser.add_argument("--iters", type=int, default=500)
     parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--noise_std", type=float, default=0.0)
     args = parser.parse_args()
 
     PLOT = False
     
-    image_ids = [f"{i:04d}" for i in range(1, 11)]  
+    image_ids = eval_ids 
 
-    results = []
+    results_dir = Path("results/dip")
+    figures_dir = results_dir / "figures"
 
-    for image_id in image_ids:
-        print(f"\nRunning DIP on image {image_id}")
+    results_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    experiment_name = (
+        f"x{args.scale}_noise{args.noise_std}"
+        f"_lr{args.lr}_iters{args.iters}"
+    )
+
+    csv_path = results_dir / f"dip_{experiment_name}.csv"
+
+    if csv_path.exists():
+        df = pd.read_csv(csv_path, dtype={"image_id": str})
+        results = df.to_dict("records")
+        completed = set(df["image_id"])
+        print(f"Resuming: {len(completed)} images completed")
+    else:
+        results = []
+        completed = set()
+
+    for i, image_id in enumerate(image_ids, start=1):
+
+        if image_id in completed:
+            print(f"Skipping {image_id}: already completed")
+            continue
+
+        print(f"\nImage {i}/{len(image_ids)}: {image_id}")
 
         result = run_dip(
             image_id=image_id,
             learning_rate=args.lr,
             num_iterations=args.iters,
-            return_images=False,
+            return_images=True,
+            noise_std=args.noise_std,
             scale=args.scale
         )
 
-        results.append(result)
+        # Save qualitative comparison
+        fig, axes = plt.subplots(1, 4, figsize=(14, 4))
+
+        panels = [
+            ("LR input", result["_lr_noisy_np"]),
+            ("Bicubic", result["_bicubic_np"]),
+            ("DIP", result["_out_np"]),
+            ("Ground Truth", result["_hr_np"])
+        ]
+
+        for ax, (title, img) in zip(axes, panels):
+            ax.imshow(img.transpose(1, 2, 0))
+            ax.set_title(title)
+            ax.axis("off")
+
+        plt.tight_layout()
+
+        figures_dir.mkdir(parents=True, exist_ok=True)
+
+        plt.savefig(
+            figures_dir / f"{image_id}_{experiment_name}.png",
+            dpi=300,
+            bbox_inches="tight"
+        )
+
+        plt.close(fig)
+
+        metrics = {
+            k: v for k, v in result.items()
+            if not k.startswith("_")
+        }
+
+        results.append(metrics)
+
+        df = pd.DataFrame(results)
+        df.to_csv(csv_path, index=False)
+
+        print(f"PSNR: {metrics['psnr']:.2f}")
+        print(f"SSIM: {metrics['ssim']:.4f}")
+        print(f"LPIPS: {metrics['lpips']:.4f}")
+        print(f"Results saved: {csv_path}")
 
     df = pd.DataFrame(results)
 
-    print("\nResults:")
-    print(df)
+    print("\nFinal Mean Results:")
 
-    print("\nMean PSNR:", df["psnr"].mean())
-    print("\nMean SSIM:", df["ssim"].mean())
-    print("\nMean LPIPS:", df["lpips"].mean())
-
-    df.to_csv(f"dip_results_x{args.scale}.csv", index=False)
+    print(df[[
+        "psnr",
+        "ssim",
+        "lpips",
+        "bicubic_psnr",
+        "bicubic_ssim",
+        "bicubic_lpips"
+    ]].mean())

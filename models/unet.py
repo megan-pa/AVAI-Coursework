@@ -125,8 +125,6 @@ class UNet(nn.Module):
 
         return self.final(up1)
 
-
-
 class unetConv2(nn.Module):
     def __init__(self, in_size, out_size, norm_layer, need_bias, pad):
         super(unetConv2, self).__init__()

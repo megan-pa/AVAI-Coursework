@@ -21,6 +21,9 @@ print('Device:', device)
 
 lpips_fn = lpips.LPIPS(net='alex').to(device)
 
+tuning_ids = [f"{i:04d}" for i in range(801, 806)]
+eval_ids = [f"{i:04d}" for i in range(806, 856)]
+
 # --- Section 2.2: Adding Noise ---
 def add_noise(image, noise_std=0.05, seed=42):
     rng = np.random.default_rng(seed)
@@ -125,9 +128,43 @@ def get_mgrid(h, w):
     ys, xs = torch.linspace(-1, 1, h), torch.linspace(-1, 1, w)
     return torch.stack(torch.meshgrid(ys, xs, indexing='ij'), -1).reshape(-1, 2)
 
-def load(path, size):
-    img = Image.open(path).convert('RGB').crop((0, 0, size, size))
-    return np.asarray(img, dtype=np.float32).transpose(2, 0, 1) / 255.0 
+def load_images(image_id, crop=32):
+    split = 'train' if int(image_id) <= 800 else 'valid'
+
+    lr = Image.open(
+        f'data/DIV2K_{split}_LR_x8/{image_id}x8.png'
+    ).convert('RGB')
+
+    hr = Image.open(
+        f'data/DIV2K_{split}_HR/{image_id}.png'
+    ).convert('RGB')
+
+    # calculating centre crop for low-resolution image
+    w, h = lr.size
+
+    left = (w - crop) // 2
+    top = (h - crop) // 2
+    
+    lr = lr.crop((
+        left,
+        top,
+        left + crop,
+        top + crop
+    ))
+
+    # Extract corresponding HR region
+    hr = hr.crop((
+        left * 8,
+        top * 8,
+        (left + crop) * 8,
+        (top + crop) * 8
+    ))
+
+    # Convert to NumPy arrays (C, H, W)
+    lr_np = np.asarray(lr, dtype=np.float32).transpose(2, 0, 1) / 255.0
+    hr_np = np.asarray(hr, dtype=np.float32).transpose(2, 0, 1) / 255.0
+
+    return lr_np, hr_np
 
 def save_comparison(lr_np, out_np, hr_np, path):
     lr_t = torch.from_numpy(lr_np).unsqueeze(0)
@@ -151,9 +188,7 @@ def save_comparison(lr_np, out_np, hr_np, path):
 def run_inr(image_id, lr=1e-4, iters=500, scale=8, crop=32, noise_std=0.00):
     assert scale in (8, 16), f"scale must be 8 or 16, got {scale}"
     
-    split = 'train' if int(image_id) <= 800 else 'valid'
-    lr_np = load(f'data/DIV2K_{split}_LR_x8/{image_id}x8.png', crop)
-    hr_np = load(f'data/DIV2K_{split}_HR/{image_id}.png', crop * scale)
+    lr_np, hr_np = load_images(image_id, crop=crop)
 
     if scale == 16: 
         lr_np = downscale_image(lr_np, factor=2)
@@ -194,10 +229,10 @@ def run_inr(image_id, lr=1e-4, iters=500, scale=8, crop=32, noise_std=0.00):
         opt.step()
 
         if i % 50 == 0:
-            with torch.no_grad():
-                p = peak_signal_noise_ratio(hr_np, np.clip(render()[0].cpu().numpy(), 0, 1), data_range=1.0)
-                s = structural_similarity(hr_np, np.clip(render()[0].cpu().numpy(), 0, 1), data_range=1.0, channel_axis=0)
-            print(f'Iter {i} loss {loss.item():.6f} PSNR {p:.2f}', flush=True)
+            print(
+                f"Iter {i}/{iters} | Loss: {loss.item():.6f}",
+                flush=True
+            )
 
     with torch.no_grad():
         out_np = np.clip(render()[0].cpu().numpy(), 0, 1)
@@ -207,8 +242,8 @@ def run_inr(image_id, lr=1e-4, iters=500, scale=8, crop=32, noise_std=0.00):
 
     return {
         "image_id": image_id,
-        "lr": lr,
-        "iters": iters,
+        "learning_rate": lr,
+        "iterations": iters,
         "noise_std": noise_std,
         "scale": scale, 
 
@@ -231,22 +266,103 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--scale", type=int, default=8, choices=[8, 16])
     parser.add_argument("--iters", type=int, default=500)
-    parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--lr", type=float, default=0.0001)
     parser.add_argument("--noise_std", type=float, default=0.0)
     args = parser.parse_args()
 
-    results = [run_inr(f"{i:04d}", lr=args.lr, iters=args.iters, scale=args.scale, noise_std=args.noise_std) for i in range(1, 11)]
+    image_ids = eval_ids
 
-    r = results[0]
-    example_path = f"inr_example_x{args.scale}.png"
-    save_comparison(r["_lr_noisy_np"], r["_out_np"], r["_hr_np"], "inr_noise_example.png")
-    print(f"Saved {example_path}")
-    
-    for r in results:
-        for k in ("_lr_np", "_hr_np", "_out_np", "_lr_noisy_np"):
-            r.pop(k)
+    results_dir = Path("results/inr")
+    figures_dir = results_dir / "figures"
+
+    results_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    experiment_name = (
+        f"x{args.scale}_noise{args.noise_std}"
+        f"_lr{args.lr}_iters{args.iters}"
+    )
+
+    csv_path = results_dir / f"inr_{experiment_name}.csv"
+
+    # Resume from previously completed experiments
+    if csv_path.exists():
+        df = pd.read_csv(csv_path, dtype={"image_id": str})
+        results = df.to_dict("records")
+        completed = set(df["image_id"])
+        print(f"Resuming: {len(completed)} images completed")
+    else:
+        results = []
+        completed = set()
+
+    for i, image_id in enumerate(image_ids, start=1):
+
+        if image_id in completed:
+            print(f"Skipping {image_id}: already completed")
+            continue
+
+        print(f"\nImage {i}/{len(image_ids)}: {image_id}")
+
+        result = run_inr(
+            image_id=image_id,
+            lr=args.lr,
+            iters=args.iters,
+            scale=args.scale,
+            noise_std=args.noise_std,
+            crop=32
+        )
+
+        # Save qualitative comparison
+        fig, axes = plt.subplots(1, 4, figsize=(14, 4))
+
+        panels = [
+            ("LR input", result["_lr_noisy_np"]),
+            ("Bicubic", result["_bicubic_np"]),
+            ("INR (SIREN)", result["_out_np"]),
+            ("Ground Truth", result["_hr_np"])
+        ]
+
+        for ax, (title, img) in zip(axes, panels):
+            ax.imshow(img.transpose(1, 2, 0))
+            ax.set_title(title)
+            ax.axis("off")
+
+        plt.tight_layout()
+
+        plt.savefig(
+            figures_dir / f"{image_id}_{experiment_name}.png",
+            dpi=300,
+            bbox_inches="tight"
+        )
+
+        plt.close(fig)
+
+        # Exclude image arrays from CSV
+        metrics = {
+            k: v for k, v in result.items()
+            if not k.startswith("_")
+        }
+
+        results.append(metrics)
+
+        # Save after every image
+        df = pd.DataFrame(results)
+        df.to_csv(csv_path, index=False)
+
+        print(f"PSNR: {metrics['psnr']:.2f}")
+        print(f"SSIM: {metrics['ssim']:.4f}")
+        print(f"LPIPS: {metrics['lpips']:.4f}")
+        print(f"Results saved: {csv_path}")
 
     df = pd.DataFrame(results)
-    print(df)
-    print(df[['psnr', 'ssim', 'lpips']].mean())
-    df.to_csv(f"inr_results_x{args.scale}.csv", index=False)
+
+    print("\nFinal Mean Results:")
+
+    print(df[[
+        "psnr",
+        "ssim",
+        "lpips",
+        "bicubic_psnr",
+        "bicubic_ssim",
+        "bicubic_lpips"
+    ]].mean())
